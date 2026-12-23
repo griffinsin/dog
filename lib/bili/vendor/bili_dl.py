@@ -196,9 +196,12 @@ def _fetch_to_part(http_client, urls, part, referer, label, start_mirror,
             break
         url = urls[mirror % len(urls)]
         try:
-            extra = {"Origin": "https://www.bilibili.com"}
-            if have:
-                extra["Range"] = f"bytes={have}-"
+            # 首次请求也带 Range：部分 PCDN 节点（如 upos-sz-mirrorcosov）对「不带
+            # Range 的整文件 GET」直接回 567/403，带 Range 才放行。have=0 时用
+            # bytes=0- 请求整段，服务端正常回 206；若它忽略 Range 回 200，下面的
+            # resp.status != 206 分支会照常从头写，不受影响。
+            extra = {"Origin": "https://www.bilibili.com",
+                     "Range": f"bytes={have}-"}
             try:
                 resp = http_client.open(url, referer, extra)
             except urllib.error.HTTPError as e:

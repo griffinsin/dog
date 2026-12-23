@@ -31,6 +31,10 @@ node_modules/
 # 打包时漏掉、brew 装出缺文件的残包。lib/bili/vendor 早先靠 git mv 侥幸绕过，
 # lib/dl/vendor 新建时就被坑了（1.0.85 装出来找不到 vendor 脚本）。
 
+# Python 缓存（vendor 里的 .py 被 import/编译时生成，不该提交）
+__pycache__/
+*.pyc
+
 # 其他
 *.bak
 *.cache
