@@ -2,7 +2,8 @@
 """One-shot manual UUTalk clock-in/out on a USB-connected Android phone via adb.
 
 usage: uu_clock_adb.py [--dry-run]
-  Punches whichever shift the button names (上班打卡 / 下班打卡).
+  Taps the clock button for whichever shift is still 未打卡 (the schedule fires
+  the right window; this UU build's button is a bare 打卡 and the app picks the shift).
   Skipped if the button is 更新打卡 (it would overwrite the latest record).
   --dry-run navigate to the clock page and print the state, never tap the punch button
 
@@ -128,10 +129,18 @@ FALLBACK = {"oa_clock_entry": (214, 1588), "punch": (541, 1213), "refresh": (541
 
 def tap(node, fallback=None):
     x1, y1, x2, y2 = node["box"]
-    # stale web bounds show up as zero-size or squeezed against the right edge mid-transition
-    if x2 - x1 >= 40 and y2 - y1 >= 20:
+    size = adb("wm", "size")
+    m = re.search(r"(\d+)x(\d+)", size)
+    sw = int(m.group(1)) if m else 0
+    # The OA web view reports text bounds as stale in two shapes: zero-size, or a thin
+    # sliver pinned to the right screen edge (e.g. [1025,y][1080,y2] on a 1080-wide
+    # screen). A sliver passes a naive size check, but its center sits at the far right,
+    # so tapping it lands on the right-hand grid column (加班) instead of the left one
+    # (考勤打卡). Treat both shapes as stale and fall back to the fixed layout coordinate.
+    sliver_right = sw and x2 >= sw - 2 and (x2 - x1) < 80
+    if x2 - x1 >= 40 and y2 - y1 >= 20 and not sliver_right:
         tap_xy((x1 + x2) / 2, (y1 + y2) / 2)
-    elif fallback and "1080x2340" in adb("wm", "size"):
+    elif fallback and "1080x2340" in size:
         tap_xy(*fallback)
     else:
         sys.exit(f"「{node['text'] or node['desc']}」没有坐标，无法点击")
@@ -308,21 +317,25 @@ def close_success_dialog(nodes, shift):
 def run(dry):
     open_clock_page()
     nodes, btn = wait_button()
-    log(f"上班：{column_state(nodes, '上班')}；下班：{column_state(nodes, '下班')}")
+    up, down = column_state(nodes, "上班"), column_state(nodes, "下班")
+    log(f"上班：{up}；下班：{down}")
     log(f"按钮：{btn['text']}")
+    # 不靠按钮文字分辨上班/下班：不同 UU 版本按钮时而是「上班打卡/下班打卡」，时而只是一个
+    # 「打卡」（由 app 按当前时间决定打哪班）。班次由调度的时间窗保证——到点就点这颗按钮即可。
+    # 这里只保留与班次无关的安全闸：按钮是「更新打卡」说明该打的已打过、再点会覆盖记录，跳过；
+    # 否则必须确有一班「未打卡」才点。
     if "更新" in btn["text"]:
-        log("没有需要打的班次，跳过")
+        log("按钮是「更新打卡」，该打的已打过，跳过")
         return "skip"
-    shift = next((x for x in ("上班", "下班") if x in btn["text"]), None)
+    # 即将打的班次：第一列仍为「未打卡」的那班（上班在下班之前），仅用于日志和打卡后核对
+    shift = next((s for s, st in (("上班", up), ("下班", down)) if "未打卡" in (st or "")), None)
     if not shift:
-        sys.exit("按钮看不出是哪一班，已停止")
-    if "未打卡" not in (column_state(nodes, shift) or ""):
-        sys.exit(f"没读到{shift}「未打卡」，为避免误打已停止")
+        sys.exit("两班都不是「未打卡」，没有要打的卡，已停止")
     if dry:
-        log(f"dry-run：会打{shift}卡，不点")
+        log(f"dry-run：会点打卡（预计 {shift}，按钮「{btn['text']}」），不点")
         return "dryrun"
 
-    log(f"点击{shift}打卡")
+    log(f"点击打卡（预计 {shift}）")
     tap(btn, FALLBACK["punch"])
     time.sleep(3)
     for _ in range(5):
