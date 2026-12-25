@@ -57,7 +57,6 @@ CFG_DIR="$HOME/.config/dog/clock"
 CONFIG="$CFG_DIR/config.sh"
 LOGDIR="$CFG_DIR/logs"            # 调度日志（按天）
 LOG_UU="$CFG_DIR/uu_logs"         # 打卡脚本的日志 + 截图（经 UU_CLOCK_LOG_DIR 传入）
-DEVICE_FILE="$CFG_DIR/device"     # 记住选过的手机序列号，下次不再问
 
 log() { echo "[$(/bin/date '+%F %T')] $*" | tee -a "$LOGDIR/$(/bin/date +%Y%m%d).log"; }
 fmt() { /bin/date -r "$1" "+%F %a %H:%M:%S"; }
@@ -139,23 +138,17 @@ next_window() {
 }
 
 # 选定要打卡的手机，并 export ANDROID_SERIAL（adb 所有命令自动只认这台，vendored
-# python 不用改）。规则：记住的那台还在线就直接用、不问；否则——只有一台自动用，多台
-# 弹菜单让你选——选完存 DEVICE_FILE，下次不再问。换手机/想改：删掉 $DEVICE_FILE 再跑。
-# 复用 globals 的 dog_select_adb_device（send/recv 同款），它设 DOG_SELECTED_ADB_DEVICE。
+# python 不用改）。每次运行都重新检测、重新指定，不记忆、不留文件——这样不会把设备记错、
+# 也省去手动清理。规则：只有一台直接用；多台弹菜单让你选一次。选定后本次运行锁定这台，
+# 中途掉线由 do_run 等它重连、绝不中途换台。复用 globals 的 dog_select_adb_device
+# （send/recv 同款），它设 DOG_SELECTED_ADB_DEVICE。
 resolve_device() {
-    local saved=""
-    [ -f "$DEVICE_FILE" ] && saved="$(cat "$DEVICE_FILE" 2>/dev/null)"
-    if [ -n "$saved" ] && dog_select_adb_device "打卡" "$saved" >/dev/null 2>&1; then
-        :                                   # 记住的设备仍在线，直接用
-    elif dog_select_adb_device "打卡"; then  # 一台自动 / 多台弹菜单选
-        [ -n "$saved" ] && dog_log "上次选的设备不在线了，已重新选择"
-    else
-        return 1                             # 没有设备
+    if dog_select_adb_device "打卡"; then
+        export ANDROID_SERIAL="$DOG_SELECTED_ADB_DEVICE"
+        log "打卡设备：$ANDROID_SERIAL"
+        return 0
     fi
-    echo "$DOG_SELECTED_ADB_DEVICE" > "$DEVICE_FILE"
-    export ANDROID_SERIAL="$DOG_SELECTED_ADB_DEVICE"
-    log "打卡设备：$ANDROID_SERIAL"
-    return 0
+    return 1
 }
 
 # 指定序列号的设备当前是否在线（状态 device）
@@ -171,7 +164,7 @@ do_run() {
     local waited=0
     until device_online "${ANDROID_SERIAL:-}"; do
         if (( waited >= 60 )); then
-            log "⚠ 选定设备 ${ANDROID_SERIAL:-?} 未连接，本次打卡跳过（插回该手机，下个窗口会照常；换机删 $DEVICE_FILE 重选）"
+            log "⚠ 选定设备 ${ANDROID_SERIAL:-?} 未连接，本次打卡跳过（插回该手机，下个窗口会照常）"
             return 1
         fi
         (( waited == 0 )) && log "选定设备 ${ANDROID_SERIAL:-?} 暂不在线，等待重连…（最多 60s）"
@@ -182,7 +175,7 @@ do_run() {
     log "开始打卡（$(power_state)）"
     local rc=0
     UU_CLOCK_LOG_DIR="$LOG_UU" python3 "$VENDOR_PY" || rc=$?
-    log "打卡流程结束 exit=$rc（详细见 $LOG_UU/uu_clock.log）"
+    log "打卡流程结束 exit=${rc}（详细见 $LOG_UU/uu_clock.log）"
 }
 
 run_loop() {
@@ -235,7 +228,7 @@ run_loop() {
 
         now=$(/bin/date +%s)
         if (( now - target > MAX_LATE * 60 )); then
-            log "⚠ 错过 $(fmt "$target")（晚 $(( (now - target) / 60 )) 分钟 > MAX_LATE=$MAX_LATE），跳过本次$( ((slept>0)) && echo "；主因：等待期间系统睡眠约 $(( slept / 60 )) 分钟（$(power_state)）" )"
+            log "⚠ 错过 $(fmt "$target")（晚 $(( (now - target) / 60 )) 分钟 > MAX_LATE=${MAX_LATE}），跳过本次$( ((slept>0)) && echo "；主因：等待期间系统睡眠约 $(( slept / 60 )) 分钟（$(power_state)）" )"
         else
             (( slept > 0 )) && log "注意：等待期间曾睡眠约 $(( slept / 60 )) 分钟，但醒来仍在容忍范围内，照常打卡"
             do_run
@@ -260,8 +253,8 @@ dog clock —— 前台常驻，定时在安卓手机上模拟 UU 考勤打卡
   dog clock -h           显示本帮助
 
 多台手机
-  运行时自动检测：只有一台直接用；多台会让你选一次，选完记住，下次不再问。
-  想换手机：删掉 ~/.config/dog/clock/device 再运行即可重新选。
+  每次运行都重新检测、重新指定（不记忆）：只有一台直接用；多台会让你选一次。
+  想换手机：直接插上要用的那台再运行即可，不用清理任何文件。
 
 配置（时间窗、错过容忍）
   ~/.config/dog/clock/config.sh    —— dog clock --edit 打开它，保存后重启 dog clock
@@ -311,11 +304,8 @@ case "${1:-}" in
         for r in "${RULES[@]}"; do echo "  $r"; done
         read -r ws we <<< "$(next_window "$(/bin/date +%s)")"
         [ -n "${ws:-}" ] && echo "下一个时间窗：$(/bin/date -r "$ws" '+%F %a %H:%M')–$(/bin/date -r "$we" +%H:%M)"
-        if [ -f "$DEVICE_FILE" ]; then
-            echo "记住的打卡设备：$(cat "$DEVICE_FILE")（想换：删 $DEVICE_FILE 后重跑）"
-        else
-            echo "记住的打卡设备：（还没选过，首次运行时若有多台会让你选）"
-        fi
+        echo "当前连接的设备（每次运行时重新检测、重新指定；多台会让你选一次）："
+        adb devices 2>/dev/null | awk 'NR>1 && $2=="device"{print "  "$1}' | grep . || echo "  （无，插上手机再跑）"
         echo "电源/合盖：$(power_state)"
         echo "── 最近日志 ──"
         tail -n 15 "$LOGDIR/$(/bin/date +%Y%m%d).log" 2>/dev/null || echo "（暂无今日日志）"
