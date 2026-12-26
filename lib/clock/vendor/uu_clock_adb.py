@@ -307,10 +307,21 @@ def close_success_dialog(nodes, shift):
     at = next((t for t in texts if re.fullmatch(r"\d{1,2}:\d{2}(:\d{2})?", t)), "")
     log(f"打卡成功：{shift} {at}")
     screenshot("success-dialog")
+    # 关闭成功弹窗只是收尾——打卡在弹窗出现时就已记录。「确定」常是 web 弹窗的残缺坐标
+    # （零尺寸/贴右边缘），点不到也绝不能把已成功的打卡当成失败：有真坐标就点，否则用返回键
+    # 关弹窗（关不掉也无妨，下次进入会清理）。
+    closed = False
     ok = find(nodes, lambda n: n["text"] == "确定")
     if ok:
-        tap(ok)
-        time.sleep(2)
+        try:
+            tap(ok)
+            closed = True
+        except SystemExit:
+            closed = False
+    if not closed:
+        log("成功弹窗「确定」无可用坐标，改用返回键关闭（打卡已成功，不影响）")
+        adb("input", "keyevent", "KEYCODE_BACK")
+    time.sleep(2)
     return True
 
 
