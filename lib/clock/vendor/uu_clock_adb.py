@@ -2,9 +2,10 @@
 """One-shot manual UUTalk clock-in/out on a USB-connected Android phone via adb.
 
 usage: uu_clock_adb.py [--dry-run]
-  Taps the clock button for whichever shift is still 未打卡 (the schedule fires
-  the right window; this UU build's button is a bare 打卡 and the app picks the shift).
-  Skipped if the button is 更新打卡 (it would overwrite the latest record).
+  Taps the clock button whenever one is available — including rest days, to leave an
+  overtime record. Shift is read from the button text (上班打卡/下班打卡) or else from
+  whichever column is still 未打卡. Skipped only if the button is 更新打卡 (that shift is
+  already punched and tapping would overwrite the record).
   --dry-run navigate to the clock page and print the state, never tap the punch button
 
 Every run appends to uu_clock_logs/uu_clock.log and saves a final screenshot there
@@ -167,7 +168,10 @@ def on_oa_home(n):
 
 
 def is_punch_button(n):
-    return "打卡" in n["text"] and n["text"] not in ("考勤打卡", "补卡", "未打卡", "已打卡")
+    # 真正可点的打卡按钮：含「上班打卡/下班打卡/更新打卡」，或就是「打卡」。
+    # 必须排除同样含「打卡」二字的状态标签：无需打卡、今日休息无需打卡、考勤打卡、补卡、未打卡、已打卡。
+    t = n["text"]
+    return t == "打卡" or any(k in t for k in ("上班打卡", "下班打卡", "更新打卡"))
 
 
 def open_clock_page():
@@ -331,17 +335,18 @@ def run(dry):
     up, down = column_state(nodes, "上班"), column_state(nodes, "下班")
     log(f"上班：{up}；下班：{down}")
     log(f"按钮：{btn['text']}")
-    # 不靠按钮文字分辨上班/下班：不同 UU 版本按钮时而是「上班打卡/下班打卡」，时而只是一个
-    # 「打卡」（由 app 按当前时间决定打哪班）。班次由调度的时间窗保证——到点就点这颗按钮即可。
-    # 这里只保留与班次无关的安全闸：按钮是「更新打卡」说明该打的已打过、再点会覆盖记录，跳过；
-    # 否则必须确有一班「未打卡」才点。
+    # 决定点不点：只要有「上班打卡/下班打卡/打卡」按钮就点——休息日加班也要打卡留痕作加班
+    # 证明（那天两列虽是「无需打卡」，但按钮可点）。唯一跳过的是「更新打卡」：那班已经打过，
+    # 再点会覆盖已有记录。
     if "更新" in btn["text"]:
         log("按钮是「更新打卡」，该打的已打过，跳过")
         return "skip"
-    # 即将打的班次：第一列仍为「未打卡」的那班（上班在下班之前），仅用于日志和打卡后核对
-    shift = next((s for s, st in (("上班", up), ("下班", down)) if "未打卡" in (st or "")), None)
+    # 班次：优先看按钮文字（如「上班打卡」），其次看哪一列还「未打卡」。休息日加班时两列是
+    # 「无需打卡」，就靠按钮文字判定。仅用于日志和打卡后核对。
+    shift = next((x for x in ("上班", "下班") if x in btn["text"]), None) \
+        or next((s for s, st in (("上班", up), ("下班", down)) if "未打卡" in (st or "")), None)
     if not shift:
-        sys.exit("两班都不是「未打卡」，没有要打的卡，已停止")
+        sys.exit("按钮和两列都看不出要打哪一班，已停止")
     if dry:
         log(f"dry-run：会点打卡（预计 {shift}，按钮「{btn['text']}」），不点")
         return "dryrun"
