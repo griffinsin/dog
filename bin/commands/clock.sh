@@ -86,6 +86,14 @@ RULES=(
   "6-7 18:30 18:50"
 )
 MAX_LATE=10     # 到点时若因睡眠等错过超过这么多分钟，就跳过本次不补打
+
+# 例外日期：列出的整天都不打卡（请假/休假/出差等，须写明具体日期）。
+#   单日：      "2026-12-31"
+#   区间(含首尾)："2027-01-01..2027-01-03"
+#   留空=没有例外。改完保存后重启 dog clock 生效。
+SKIP=(
+  # "2027-01-01..2027-01-03"
+)
 EOF
         chmod 600 "$CONFIG"
         dog_log "已生成默认配置：$CONFIG"
@@ -93,6 +101,8 @@ EOF
     fi
     # shellcheck disable=SC1090
     source "$CONFIG"
+    # 旧配置没有 SKIP：兜底成空数组（bash 3.2 下 set -u 展开未定义数组会报错）
+    [ -n "${SKIP+x}" ] || SKIP=()
 }
 
 validate_rules() {
@@ -105,6 +115,41 @@ validate_rules() {
         [[ "$s" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ && "$e" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ && "$s" < "$e" ]] \
             || { dog_error "非法时间窗（HH:MM，开始早于结束，不跨天）：$r"; return 1; }
     done
+}
+
+# 校验 SKIP 例外清单：每项是 YYYY-MM-DD 或 YYYY-MM-DD..YYYY-MM-DD（区间须起<=止）
+validate_skip() {
+    local item d re='[0-9]{4}-[0-9]{2}-[0-9]{2}'
+    for item in ${SKIP[@]+"${SKIP[@]}"}; do
+        [ -z "$item" ] && continue
+        if [[ "$item" == *".."* ]]; then
+            [[ "$item" =~ ^${re}\.\.${re}$ ]] \
+                || { dog_error "非法例外区间（应为 YYYY-MM-DD..YYYY-MM-DD）：$item"; return 1; }
+            [[ ! "${item%%..*}" > "${item##*..}" ]] \
+                || { dog_error "例外区间起始晚于结束：$item"; return 1; }
+        else
+            [[ "$item" =~ ^${re}$ ]] \
+                || { dog_error "非法例外日期（应为 YYYY-MM-DD）：$item"; return 1; }
+        fi
+        d="${item%%..*}"
+        /bin/date -j -f "%Y-%m-%d" "$d" +%s >/dev/null 2>&1 \
+            || { dog_error "例外日期不是有效日历日：$item"; return 1; }
+    done
+}
+
+# 某个日期（YYYY-MM-DD）是否在 SKIP 例外清单里（单日相等，或落在闭区间内）
+date_skipped() {
+    local d="$1" item lo hi
+    for item in ${SKIP[@]+"${SKIP[@]}"}; do
+        [ -z "$item" ] && continue
+        if [[ "$item" == *".."* ]]; then
+            lo="${item%%..*}"; hi="${item##*..}"
+            [[ ! "$d" < "$lo" && ! "$d" > "$hi" ]] && return 0
+        else
+            [ "$d" == "$item" ] && return 0
+        fi
+    done
+    return 1
 }
 
 # 星期规格（1-5 / 6-7 / 1,3,5）是否包含 $2
@@ -122,11 +167,13 @@ day_match() {
     return 1
 }
 
-# 结束晚于 $1 的第一个时间窗，输出 "开始epoch 结束epoch"（算不出则无输出）
+# 结束晚于 $1 的第一个时间窗，输出 "开始epoch 结束epoch"（算不出则无输出）。
+# 跳过 SKIP 例外清单里的整天；向后多看些天，以便跨过较长的请假/休假区间。
 next_window() {
     local after=$1 n day wd r d s e ws we
-    for n in $(seq 0 15); do
+    for n in $(seq 0 60); do
         day=$(/bin/date -r "$after" -v+"${n}"d +%Y-%m-%d); wd=$(/bin/date -r "$after" -v+"${n}"d +%u)
+        date_skipped "$day" && continue
         for r in "${RULES[@]}"; do
             read -r d s e <<< "$r"
             day_match "$d" "$wd" || continue
@@ -181,6 +228,7 @@ do_run() {
 run_loop() {
     ensure_config
     validate_rules || exit 1
+    validate_skip || exit 1
     dog_ensure_adb "打卡" || exit 1
     # 启动时检测一轮设备、选定并记住（多台会在此交互选一次，之后不再问）
     resolve_device || exit 1
@@ -248,20 +296,26 @@ dog clock —— 前台常驻，定时在安卓手机上模拟 UU 考勤打卡
   dog clock              启动常驻，按配置的时间窗自动打卡，一直运行直到你停它
   dog clock --dry-run    立即只走一次「识别但不点」，看它认得对不对，然后退出（首次必测）
   dog clock --once       立即真打一次卡，然后退出（手动补打用）
-  dog clock --edit       编辑时间窗配置（首次自动生成默认）
-  dog clock --status     看配置、下一个时间窗、最近日志
+  dog clock --edit       编辑配置：时间窗 / 例外日期 / 错过容忍（首次自动生成默认）
+  dog clock --status     看配置、例外日期、下一个时间窗、连接的设备、最近日志
   dog clock -h           显示本帮助
 
 多台手机
   每次运行都重新检测、重新指定（不记忆）：只有一台直接用；多台会让你选一次。
   想换手机：直接插上要用的那台再运行即可，不用清理任何文件。
 
-配置（时间窗、错过容忍）
+配置（时间窗、错过容忍、例外日期）
   ~/.config/dog/clock/config.sh    —— dog clock --edit 打开它，保存后重启 dog clock
+  例外日期 SKIP：列出的整天都不打卡（请假/休假/出差）。单日 "2026-12-31"，
+    区间 "2027-01-01..2027-01-03"（含首尾）。--status 可核对下一个时间窗是否已跳过。
+
+日志与截图
+  ~/.config/dog/clock/logs/        调度日志（按天，dog clock --status 会 tail 今天的）
+  ~/.config/dog/clock/uu_logs/     打卡脚本日志 uu_clock.log + 每次结果截图
 
 安全
-  打卡脚本带多重闸：前台不是 UU 就停、按钮是「更新打卡」跳过、弹「早退打卡」点取消、
-  读不到「未打卡」不打。第一次务必先 dog clock --dry-run 确认识别无误，再正式常驻。
+  打卡脚本带多重闸：前台不是 UU 就停、按钮是「更新打卡」跳过、弹「早退打卡」点取消。
+  第一次务必先 dog clock --dry-run 确认识别无误，再正式常驻。
 HELP
 }
 
@@ -299,11 +353,18 @@ case "${1:-}" in
     --status)
         ensure_config
         validate_rules || exit 1
+        validate_skip || exit 1
         print_color "$CYAN" "配置：$CONFIG"
         echo "时间窗："
         for r in "${RULES[@]}"; do echo "  $r"; done
+        if (( ${#SKIP[@]} )); then
+            echo "例外日期（整天不打卡）："
+            for s in ${SKIP[@]+"${SKIP[@]}"}; do [ -n "$s" ] && echo "  $s"; done
+        else
+            echo "例外日期：无（dog clock --edit 里的 SKIP 可添加）"
+        fi
         read -r ws we <<< "$(next_window "$(/bin/date +%s)")"
-        [ -n "${ws:-}" ] && echo "下一个时间窗：$(/bin/date -r "$ws" '+%F %a %H:%M')–$(/bin/date -r "$we" +%H:%M)"
+        [ -n "${ws:-}" ] && echo "下一个时间窗：$(/bin/date -r "$ws" '+%F %a %H:%M')–$(/bin/date -r "$we" +%H:%M)（已跳过例外日期）"
         echo "当前连接的设备（每次运行时重新检测、重新指定；多台会让你选一次）："
         adb devices 2>/dev/null | awk 'NR>1 && $2=="device"{print "  "$1}' | grep . || echo "  （无，插上手机再跑）"
         echo "电源/合盖：$(power_state)"
